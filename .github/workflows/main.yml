@@ -1,0 +1,97 @@
+# Upload a .zip containing the Android project to this repo -> an APK appears under "Releases".
+name: Zip to APK
+
+on:
+  push:
+    paths:
+      - '**.zip'
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: 'Path of the zip inside the repo (optional; default = the zip that was just uploaded)'
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Pick the zip
+        id: pick
+        env:
+          INPUT_ZIP: ${{ github.event.inputs.zip_path }}
+        run: |
+          ZIP="$INPUT_ZIP"
+          if [ -z "$ZIP" ]; then ZIP=$(git show --name-only --pretty=format: HEAD -- '*.zip' | grep -v '^$' | head -n1 || true); fi
+          if [ -z "$ZIP" ]; then ZIP=$(git ls-files '*.zip' | head -n1 || true); fi
+          if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
+            echo "::error::No .zip file found in the repository. Upload your project zip and run again."
+            exit 1
+          fi
+          echo "Using zip: $ZIP"
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+
+      - name: Unzip and find the Android project
+        id: proj
+        env:
+          ZIP: ${{ steps.pick.outputs.zip }}
+        run: |
+          rm -rf /tmp/proj && mkdir /tmp/proj
+          unzip -q "$ZIP" -d /tmp/proj
+          S=$(find /tmp/proj \( -name settings.gradle -o -name settings.gradle.kts \) -not -path '*/build/*' | head -n1)
+          if [ -z "$S" ]; then
+            echo "::error::No Android project (settings.gradle) found inside $ZIP"
+            exit 1
+          fi
+          DIR=$(dirname "$S")
+          echo "Android project folder: $DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build debug APK
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          set -o pipefail
+          if [ -f ./gradlew ]; then chmod +x ./gradlew; ./gradlew --no-daemon assembleDebug 2>&1 | tee /tmp/build.log
+          else gradle --no-daemon assembleDebug 2>&1 | tee /tmp/build.log; fi
+
+      - name: Show the first errors as annotations
+        if: failure()
+        run: |
+          grep -E "error:|What went wrong|Execution failed|Could not|FAILED" -A2 /tmp/build.log | head -40 | while IFS= read -r line; do echo "::error::${line}"; done
+
+      - name: Collect the APK
+        id: apk
+        run: |
+          APK=$(find "${{ steps.proj.outputs.dir }}" -name '*.apk' -path '*debug*' | head -n1)
+          if [ -z "$APK" ]; then echo "::error::Build finished but no APK was produced"; exit 1; fi
+          cp "$APK" "EHW-Bot-${{ github.run_number }}.apk"
+          echo "file=EHW-Bot-${{ github.run_number }}.apk" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EHW-Bot-apk
+          path: ${{ steps.apk.outputs.file }}
+
+      - name: Publish a release with the APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APKFILE: ${{ steps.apk.outputs.file }}
+        run: |
+          gh release create "build-${{ github.run_number }}" "$APKFILE" \
+            --title "EHW Bot build ${{ github.run_number }}" \
+            --notes "Built automatically from the uploaded zip (commit ${GITHUB_SHA::7}). Debug-signed APK: install it on the phone."
